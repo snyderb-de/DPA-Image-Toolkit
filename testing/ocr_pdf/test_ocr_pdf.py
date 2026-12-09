@@ -119,7 +119,7 @@ class OcrPdfCoreTests(unittest.TestCase):
             root = Path(temp_dir)
             source = root / "scan.png"
             _make_image(source, size=(10, 10))
-            with patch("utils.image_limits.MAX_PAGE_PIXELS", 50):
+            with patch("utils.image_limits.MAX_OCR_PAGE_PIXELS", 50):
                 result = ocr_document_to_pdf(
                     [source], root / "scan.pdf", "scan",
                     options=OcrOptions(save_pdfa=False),

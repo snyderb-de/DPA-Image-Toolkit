@@ -27,12 +27,16 @@ from PIL import Image
 
 from utils.dependencies import Dependency, DependencySet, module_available
 from utils.outcome import Outcome
-from utils.image_limits import (
-    MAX_DOCUMENT_PAGES, MAX_DOCUMENT_PIXELS, check_image_page,
-)
+from utils import image_limits
+from utils.image_limits import MAX_DOCUMENT_PAGES, MAX_DOCUMENT_PIXELS
+from utils.pdf_limits import scanned_page_limits
+from utils.system_memory import available_memory_bytes
 
-from modules.pdf_tools.compression_profiles import DEFAULT_PROFILE_KEY
-from modules.pdf_tools.core import optimize_pdf_writer
+from modules.pdf_tools.compression_profiles import (
+    DEFAULT_PROFILE_KEY,
+    get_profile_config,
+)
+from modules.pdf_tools.core import optimize_pdf_writer, reduce_pdf_size
 
 
 SUPPORTED_IMAGE_SUFFIXES = (
@@ -59,11 +63,26 @@ def _get_image_frame_count(image_path: str | Path) -> int:
         return 1
 
 
-def _build_input_page_manifest(input_files: list[Path]) -> list[dict]:
+def _check_ocr_page(image: Image.Image, source: str | Path) -> int:
+    """Refuse a page larger than OCR can hold. Return its pixel count."""
+    return image_limits.check_image_page(
+        image, source, image_limits.MAX_OCR_PAGE_PIXELS
+    )
+
+
+def _build_input_page_manifest(
+    input_files: list[Path],
+    max_document_pixels: Optional[int] = None,
+) -> list[dict]:
     """
     Expand source files into ordered OCR input pages.
 
     Multi-page TIFF files are expanded into one manifest entry per interior page.
+
+    `max_document_pixels` is for a caller about to hold every page in memory at
+    once. Page-at-a-time OCR leaves it unset: it is bounded by the page limit
+    and the page count, and a real document is far larger than any budget that
+    would protect an all-at-once build.
     """
     pages = []
     total_pixels = 0
@@ -77,10 +96,13 @@ def _build_input_page_manifest(input_files: list[Path]) -> list[dict]:
                 )
             for frame_index in range(frame_count):
                 image.seek(frame_index)
-                total_pixels += check_image_page(image, source_path)
-                if total_pixels > MAX_DOCUMENT_PIXELS:
+                total_pixels += _check_ocr_page(image, source_path)
+                if (
+                    max_document_pixels is not None
+                    and total_pixels > max_document_pixels
+                ):
                     raise ValueError(
-                        f"Document exceeds the {MAX_DOCUMENT_PIXELS:,}-pixel processing limit"
+                        f"Document exceeds the {max_document_pixels:,}-pixel processing limit"
                     )
                 display_name = (
                     f"{source_path.name} [page {frame_index + 1}/{frame_count}]"
@@ -99,31 +121,71 @@ def _build_input_page_manifest(input_files: list[Path]) -> list[dict]:
     return pages
 
 
-def _load_manifest_page_rgb(
-    page: dict, remaining_pixels: int = MAX_DOCUMENT_PIXELS
+def _narrowest_page_mode(image: Image.Image) -> str:
+    """
+    Return the smallest Pillow mode that keeps every sample of a page.
+
+    Scanners write greyscale pages as 8-bit palette images. Expanding those to
+    RGB triples the page for nothing: three identical channels to OCR, to embed
+    and to recompress.
+    """
+    if image.mode in ("1", "L"):
+        return image.mode
+    if image.mode == "P":
+        palette = image.getpalette() or []
+        if all(
+            palette[i] == palette[i + 1] == palette[i + 2]
+            for i in range(0, len(palette) - 2, 3)
+        ):
+            return "L"
+    return "RGB"
+
+
+def _load_manifest_page(
+    page: dict,
+    *,
+    keep_narrow_mode: bool,
+    remaining_pixels: Optional[int] = None,
 ) -> Image.Image:
-    """
-    Load one manifest page as an RGB PIL image.
-    """
     source_path = Path(page["source_path"])
     frame_index = int(page.get("frame_index", 0))
     try:
         with Image.open(source_path) as image:
             if frame_index:
                 image.seek(frame_index)
-            pixels = check_image_page(image, source_path)
-            if pixels > remaining_pixels:
+            pixels = _check_ocr_page(image, source_path)
+            if remaining_pixels is not None and pixels > remaining_pixels:
                 raise ValueError(
                     f"Document exceeds the {MAX_DOCUMENT_PIXELS:,}-pixel processing limit"
                 )
-            converted = image.convert("RGB")
+            mode = _narrowest_page_mode(image) if keep_narrow_mode else "RGB"
+            # convert() returns an image of its own, so it outlives the file.
+            output = image.convert(mode)
             dpi = image.info.get("dpi")
-            output = converted.copy()
             if dpi:
                 output.info["dpi"] = dpi
             return output
     except Exception as exc:
         raise RuntimeError(f"Failed to load page '{page.get('display_name', source_path.name)}': {exc}") from exc
+
+
+def _load_manifest_page_rgb(
+    page: dict, remaining_pixels: Optional[int] = None
+) -> Image.Image:
+    """
+    Load one manifest page as an RGB PIL image.
+
+    `remaining_pixels` is what is left of a document budget, for a caller that
+    keeps every loaded page.
+    """
+    return _load_manifest_page(
+        page, keep_narrow_mode=False, remaining_pixels=remaining_pixels
+    )
+
+
+def _load_manifest_page_for_ocr(page: dict) -> Image.Image:
+    """Load one manifest page in the narrowest mode that loses nothing."""
+    return _load_manifest_page(page, keep_narrow_mode=True)
 
 
 def _load_manifest_page_grayscale(page: dict) -> Optional[np.ndarray]:
@@ -137,9 +199,11 @@ def _load_manifest_page_grayscale(page: dict) -> Optional[np.ndarray]:
         with Image.open(source_path) as image:
             if frame_index:
                 image.seek(frame_index)
-            check_image_page(image, source_path)
+            _check_ocr_page(image, source_path)
             grayscale = image.convert("L")
-            return np.array(grayscale)
+        # The source is closed, and its decoded page freed, before the array
+        # copy is made: one fewer whole page held at the peak.
+        return np.array(grayscale)
     except Exception:
         return None
 
@@ -500,6 +564,115 @@ def summarize_ocr_documents(documents: list[dict]) -> dict:
     }
 
 
+# What OCR needs at its peak, per stored sample of the largest page. Measured
+# on a 117-megapixel greyscale newspaper spread: 0.9 GB for the quality
+# precheck, 0.9 GB for Tesseract and 1.3 GB to reduce the page PDF. Those
+# happen one after another, so the largest of them is the figure, rounded up.
+# A colour page is three samples a pixel and was not measured separately.
+OCR_BYTES_PER_SAMPLE = 12
+
+
+def _raw_palette_is_grey(palette) -> bool:
+    """
+    Tell whether a palette is all greys from the file header alone.
+
+    Image.getpalette() answers the same question but decodes the page first:
+    most of a second and the page's full size in memory, for every page of a
+    job that may hold hundreds.
+    """
+    data = bytes(getattr(palette, "palette", b"") or b"")
+    rawmode = getattr(palette, "rawmode", None) or getattr(palette, "mode", None)
+    if not data or len(data) % 3:
+        return False
+    if rawmode == "RGB;L":  # three planes: every red, every green, every blue
+        third = len(data) // 3
+        return data[:third] == data[third:2 * third] == data[2 * third:]
+    if rawmode == "RGB":
+        return data[0::3] == data[1::3] == data[2::3]
+    return False
+
+
+def _page_sample_count(image: Image.Image) -> int:
+    """Samples OCR will hold for this page, read without decoding it."""
+    width, height = image.size
+    if image.mode in ("1", "L"):
+        channels = 1
+    elif image.mode == "P" and _raw_palette_is_grey(image.palette):
+        channels = 1
+    else:
+        channels = 3
+    return width * height * channels
+
+
+def find_largest_ocr_page(documents: list[dict]) -> Optional[dict]:
+    """
+    Find the page of a grouped OCR job that will need the most memory.
+
+    Reads headers only. A file that cannot be opened is left for OCR itself to
+    report; it is not this function's business to fail the job.
+    """
+    largest = None
+    for document in documents:
+        for source_path in document.get("files", []):
+            try:
+                with Image.open(source_path) as image:
+                    frame_count = max(1, int(getattr(image, "n_frames", 1) or 1))
+                    for frame_index in range(frame_count):
+                        image.seek(frame_index)
+                        samples = _page_sample_count(image)
+                        if largest is None or samples > largest["samples"]:
+                            width, height = image.size
+                            largest = {
+                                "samples": samples,
+                                "pixels": width * height,
+                                "file": Path(source_path).name,
+                                "page_number": frame_index + 1,
+                                "page_count": frame_count,
+                            }
+            except Exception:
+                continue
+    return largest
+
+
+def _format_gigabytes(byte_count: int) -> str:
+    return f"{byte_count / 1024 ** 3:.1f} GB"
+
+
+def ocr_memory_warning(
+    documents: list[dict],
+    available_bytes: Optional[int] = None,
+) -> Optional[str]:
+    """
+    Say so, before the job starts, when its largest page may not fit in memory.
+
+    Returns None when the page fits or when free memory cannot be read. This
+    never stops a job: the figure is an estimate, and Windows can page.
+    """
+    if available_bytes is None:
+        available_bytes = available_memory_bytes()
+    if not available_bytes:
+        return None
+
+    largest = find_largest_ocr_page(documents)
+    if largest is None:
+        return None
+
+    needed_bytes = largest["samples"] * OCR_BYTES_PER_SAMPLE
+    if needed_bytes <= available_bytes:
+        return None
+
+    where = largest["file"]
+    if largest["page_count"] > 1:
+        where = f"{where}, page {largest['page_number']}"
+    megapixels = largest["pixels"] / 1_000_000
+    return (
+        f"Low memory: the largest page ({megapixels:.0f} megapixels, {where}) "
+        f"needs about {_format_gigabytes(needed_bytes)} and this PC has "
+        f"{_format_gigabytes(available_bytes)} free. OCR may be slow or fail. "
+        "Close other programs before a long run."
+    )
+
+
 def get_image_dpi(image_path: str | Path, fallback_dpi: int = DEFAULT_IMAGE_DPI) -> int:
     """
     Read image DPI metadata and return a credible integer DPI value.
@@ -526,6 +699,78 @@ def get_image_dpi(image_path: str | Path, fallback_dpi: int = DEFAULT_IMAGE_DPI)
     return fallback_dpi
 
 
+# The two costly precheck measurements work on this many pixels at a time, so
+# their working memory follows the band and not the page.
+PRECHECK_BAND_PIXELS = 16_000_000
+
+# Extra rows given to edge detection on each side of a band. An edge is kept
+# or dropped by what it connects to; with this much context the banded count
+# matched the whole-page count exactly on every newspaper spread it was tried
+# against.
+PRECHECK_EDGE_HALO_ROWS = 64
+
+
+def _measure_page_quality(image: np.ndarray) -> tuple[float, float, float, float]:
+    """
+    Return contrast, focus, ink coverage and edge density for one grey page.
+
+    Written as image.std(), Laplacian(CV_64F).var() and (mask > 0).mean(),
+    these copied the whole page as float64 or bool several times over: 3 GB
+    for one 117-megapixel spread. Here contrast and coverage are single passes
+    with nothing larger than the page itself, and focus and edges are taken a
+    band of rows at a time.
+
+    Contrast, focus and coverage are the same numbers as before. Focus is a
+    variance, so it is carried between bands as an exact sum and sum of
+    squares; a Laplacian of 8-bit samples fits in 16 bits.
+    """
+    height, width = image.shape[:2]
+    pixel_count = image.size
+
+    _, contrast_std = cv2.meanStdDev(image)
+    contrast = float(contrast_std[0][0])
+
+    _, thresholded = cv2.threshold(
+        image,
+        0,
+        255,
+        cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU,
+    )
+    foreground_ratio = cv2.countNonZero(thresholded) / pixel_count
+    del thresholded
+
+    band_rows = max(1, PRECHECK_BAND_PIXELS // max(width, 1))
+    halo = PRECHECK_EDGE_HALO_ROWS
+    laplacian_sum = 0.0
+    laplacian_squares = 0.0
+    edge_pixels = 0
+
+    for top in range(0, height, band_rows):
+        bottom = min(top + band_rows, height)
+        rows = bottom - top
+
+        # One row of real neighbours above and below; at the page's own top
+        # and bottom the slice ends where the page does, so OpenCV pads it
+        # exactly as it would the whole page.
+        start, stop = max(top - 1, 0), min(bottom + 1, height)
+        laplacian = cv2.Laplacian(image[start:stop], cv2.CV_16S)
+        band = laplacian[top - start:top - start + rows]
+        laplacian_sum += cv2.sumElems(band)[0]
+        laplacian_squares += cv2.norm(band, cv2.NORM_L2SQR)
+        del laplacian, band
+
+        start, stop = max(top - halo, 0), min(bottom + halo, height)
+        edges = cv2.Canny(image[start:stop], 60, 180)
+        edge_pixels += cv2.countNonZero(edges[top - start:top - start + rows])
+        del edges
+
+    laplacian_mean = laplacian_sum / pixel_count
+    blur_score = laplacian_squares / pixel_count - laplacian_mean ** 2
+    edge_density = edge_pixels / pixel_count
+
+    return contrast, blur_score, foreground_ratio, edge_density
+
+
 def assess_ocr_readiness(
     image_path: str | Path,
     frame_index: int = 0,
@@ -549,18 +794,9 @@ def assess_ocr_readiness(
 
     height, width = image.shape[:2]
     short_side = min(width, height)
-    contrast = float(image.std())
-    blur_score = float(cv2.Laplacian(image, cv2.CV_64F).var())
-
-    _, thresholded = cv2.threshold(
-        image,
-        0,
-        255,
-        cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU,
+    contrast, blur_score, foreground_ratio, edge_density = _measure_page_quality(
+        image
     )
-    foreground_ratio = float((thresholded > 0).mean())
-    edges = cv2.Canny(image, 60, 180)
-    edge_density = float((edges > 0).mean())
 
     score = 100.0
     reasons = []
@@ -677,7 +913,7 @@ def assess_document_ocr_readiness(
 
 
 def _convert_image_to_pdf_page(image_path: Path) -> Image.Image:
-    return _load_manifest_page_rgb(
+    return _load_manifest_page_for_ocr(
         {
             "source_path": Path(image_path),
             "frame_index": 0,
@@ -699,8 +935,12 @@ def build_input_pdf_from_images(
     output_pdf_path = Path(output_pdf_path)
     output_pdf_path.parent.mkdir(parents=True, exist_ok=True)
 
+    # Every page is loaded and kept until the PDF is written, so this build
+    # carries the whole-document budget that page-at-a-time OCR does not need.
     try:
-        input_pages = _build_input_page_manifest(input_files)
+        input_pages = _build_input_page_manifest(
+            input_files, max_document_pixels=MAX_DOCUMENT_PIXELS
+        )
     except (OSError, ValueError, Image.DecompressionBombError) as exc:
         return False, f"Invalid input document: {exc}"
     if not input_pages:
@@ -839,6 +1079,23 @@ def _run_ocrmypdf(
     return Outcome.ok()
 
 
+# Enough for Tesseract's closing lines, which are the ones that name the
+# failure. A damaged page can print a megabyte of per-line warnings first.
+TESSERACT_MESSAGE_BYTES = 4000
+
+
+def _read_output_tail(log, limit: int = TESSERACT_MESSAGE_BYTES) -> str:
+    """Return the last `limit` bytes of a process log as stripped text."""
+    size = log.seek(0, os.SEEK_END)
+    truncated = size > limit
+    log.seek(size - limit if truncated else 0)
+    text = log.read().decode("utf-8", errors="replace")
+    if truncated:
+        # Drop the line the cut landed in.
+        text = "[...]\n" + text.partition("\n")[2]
+    return text.strip()
+
+
 def _run_tesseract_page_pdf(
     image_path: str | Path,
     output_pdf_path: str | Path,
@@ -872,39 +1129,40 @@ def _run_tesseract_page_pdf(
         "pdf",
     ]
 
-    kwargs = {
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "text": True,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    # Tesseract's output goes to a file, not a pipe. Nothing reads a pipe while
+    # the loop below polls, so a page that printed enough warnings to fill one
+    # left Tesseract blocked on its next write and the job stuck on that page.
+    with tempfile.TemporaryFile() as output_log:
+        kwargs = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": output_log,
+            "stderr": subprocess.STDOUT,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-    try:
-        process = subprocess.Popen(cmd, **kwargs)
-    except OSError as exc:
-        return False, f"Failed to start Tesseract: {exc}"
+        try:
+            process = subprocess.Popen(cmd, **kwargs)
+        except OSError as exc:
+            return False, f"Failed to start Tesseract: {exc}"
 
-    while process.poll() is None:
-        if should_cancel and should_cancel():
-            try:
-                process.terminate()
-                process.wait(timeout=2)
-            except Exception:
+        while process.poll() is None:
+            if should_cancel and should_cancel():
                 try:
-                    process.kill()
+                    process.terminate()
+                    process.wait(timeout=2)
                 except Exception:
-                    pass
-            return False, "Operation cancelled by user."
-        time.sleep(0.1)
+                    try:
+                        process.kill()
+                    except Exception:
+                        pass
+                return False, "Operation cancelled by user."
+            time.sleep(0.1)
 
-    stdout_text = process.stdout.read() if process.stdout else ""
-    stderr_text = process.stderr.read() if process.stderr else ""
+        output_text = _read_output_tail(output_log)
 
     if process.returncode != 0:
-        message = stderr_text.strip() or stdout_text.strip()
-        if not message:
-            message = f"Tesseract exited with code {process.returncode}"
+        message = output_text or f"Tesseract exited with code {process.returncode}"
         return False, message
 
     if not output_pdf_path.exists():
@@ -932,9 +1190,14 @@ def merge_page_pdfs(
     compression_profile_key: str = DEFAULT_PROFILE_KEY,
     progress_callback: Optional[Callable[[dict], None]] = None,
     should_cancel: Optional[Callable[[], bool]] = None,
+    images_already_reduced: bool = False,
 ) -> tuple[bool, Optional[str]]:
     """
     Merge searchable page PDFs into one document PDF and add document metadata.
+
+    Every page is held in memory until the document is written. Pass
+    `images_already_reduced=True` when the page PDFs were shrunk one at a time
+    beforehand, so their images are not recompressed a second time here.
     """
     output_pdf_path = Path(output_pdf_path)
     output_pdf_path.parent.mkdir(parents=True, exist_ok=True)
@@ -947,31 +1210,35 @@ def merge_page_pdfs(
     writer = PdfWriter()
     handles = []
     try:
-        for page_pdf in page_pdfs:
-            handle = open(page_pdf, "rb")
-            handles.append(handle)
-            reader = PdfReader(handle)
-            for page in reader.pages:
-                writer.add_page(page)
+        # One OCRed page is one lossless full-page image, which is routinely
+        # larger than pypdf's default 75 MB stream cap.
+        with scanned_page_limits():
+            for page_pdf in page_pdfs:
+                handle = open(page_pdf, "rb")
+                handles.append(handle)
+                reader = PdfReader(handle)
+                for page in reader.pages:
+                    writer.add_page(page)
 
-        pdf_metadata = _metadata_to_pdf_keys(metadata)
-        if pdf_metadata:
-            writer.add_metadata(pdf_metadata)
+            pdf_metadata = _metadata_to_pdf_keys(metadata)
+            if pdf_metadata:
+                writer.add_metadata(pdf_metadata)
 
-        optimised = optimize_pdf_writer(
-            writer,
-            reduce_size_enabled=reduce_size_enabled,
-            compression_profile_key=compression_profile_key,
-            progress_callback=progress_callback,
-            should_cancel=should_cancel,
-        )
-        if optimised.was_cancelled:
-            return False, "Operation cancelled by user."
-        if not optimised.succeeded:
-            return False, optimised.error or "PDF optimization failed."
+            optimised = optimize_pdf_writer(
+                writer,
+                reduce_size_enabled=reduce_size_enabled,
+                compression_profile_key=compression_profile_key,
+                progress_callback=progress_callback,
+                should_cancel=should_cancel,
+                recompress_images=not images_already_reduced,
+            )
+            if optimised.was_cancelled:
+                return False, "Operation cancelled by user."
+            if not optimised.succeeded:
+                return False, optimised.error or "PDF optimization failed."
 
-        with open(output_pdf_path, "wb") as target:
-            writer.write(target)
+            with open(output_pdf_path, "wb") as target:
+                writer.write(target)
     except Exception as exc:
         return False, f"Failed to merge OCR page PDFs: {exc}"
     finally:
@@ -1007,8 +1274,14 @@ def _materialize_manifest_page(
 
     target_path = temp_dir / f"page_source_{page_index:04d}.png"
     try:
-        rendered = _load_manifest_page_rgb(page)
-        rendered.save(target_path, "PNG")
+        rendered = _load_manifest_page_for_ocr(page)
+        # Pillow writes a PNG's resolution only when asked. Without it
+        # Tesseract assumed 70 DPI and a 30-inch spread scanned at 400 DPI
+        # became a 170-inch PDF page.
+        save_options = {}
+        if rendered.info.get("dpi"):
+            save_options["dpi"] = rendered.info["dpi"]
+        rendered.save(target_path, "PNG", **save_options)
         rendered.close()
     except Exception as exc:
         return None, f"{page.get('display_name', source_path.name)}: {exc}"
@@ -1052,6 +1325,43 @@ def _create_image_only_page_pdf(
     return True, None
 
 
+def _shrink_page_pdf(
+    page_pdf: Path,
+    compression_profile_key: str,
+    should_cancel: Optional[Callable[[], bool]] = None,
+) -> bool:
+    """
+    Recompress one page PDF in place. Return whether it was replaced.
+
+    Tesseract embeds a page image losslessly: 60 to 100 MB for a newspaper
+    spread. Shrinking each page as it is made means the merge holds a document
+    of small pages, not every page at full size at once -- about 13 GB for a
+    155-page volume.
+
+    A page that cannot be shrunk is kept as it is; a larger PDF is better than
+    losing a document that has already been OCRed.
+    """
+    reduced_path = page_pdf.with_name(f"{page_pdf.stem}_reduced.pdf")
+    try:
+        reduced = reduce_pdf_size(
+            page_pdf,
+            reduced_path,
+            compression_profile_key=compression_profile_key,
+            should_cancel=should_cancel,
+        )
+        if not reduced.succeeded or not reduced_path.exists():
+            return False
+        os.replace(reduced_path, page_pdf)
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            reduced_path.unlink()
+        except OSError:
+            pass
+
+
 def _run_tesseract_document_workflow(
     input_files: list[Path],
     output_pdf_path: str | Path,
@@ -1074,6 +1384,10 @@ def _run_tesseract_document_workflow(
         input_pages = _build_input_page_manifest(input_files)
         total_pages = len(input_pages)
         skip_ocr_indexes = {int(idx) for idx in (skip_ocr_page_indexes or set()) if int(idx) >= 0}
+        shrink_pages = bool(
+            reduce_size_enabled
+            and get_profile_config(compression_profile_key).get("recompress_images")
+        )
         for index, page in enumerate(input_pages, start=1):
             if should_cancel and should_cancel():
                 return Outcome.abort()
@@ -1124,6 +1438,8 @@ def _run_tesseract_document_workflow(
                 if should_cancel and should_cancel():
                     return Outcome.abort()
                 return Outcome.fail(f"{page['display_name']}: {error}")
+            if shrink_pages:
+                _shrink_page_pdf(page_pdf, compression_profile_key, should_cancel)
             page_pdfs.append(page_pdf)
 
         if should_cancel and should_cancel():
@@ -1137,6 +1453,7 @@ def _run_tesseract_document_workflow(
             compression_profile_key=compression_profile_key,
             progress_callback=progress_callback,
             should_cancel=should_cancel,
+            images_already_reduced=shrink_pages,
         )
         if not ok:
             if should_cancel and should_cancel():
