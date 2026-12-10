@@ -9,6 +9,7 @@ from typing import Callable, Optional
 
 from utils.dependencies import Dependency, DependencySet, module_available
 from utils.outcome import Outcome
+from utils.pdf_limits import scanned_page_limits
 
 from .compression_profiles import (
     DEFAULT_PROFILE_KEY,
@@ -246,9 +247,13 @@ def optimize_pdf_writer(
     compression_profile_key: str = DEFAULT_PROFILE_KEY,
     progress_callback: Optional[Callable[[dict], None]] = None,
     should_cancel: Optional[Callable[[], bool]] = None,
+    recompress_images: bool = True,
 ) -> Outcome:
     """
     Apply PDF compression settings to a PdfWriter in-place.
+
+    `recompress_images=False` is for pages whose images the same profile has
+    already recompressed; a second lossy pass would only cost quality and time.
     """
     total_pages = len(writer.pages)
     if not reduce_size_enabled:
@@ -278,7 +283,7 @@ def optimize_pdf_writer(
                 # Some streams cannot be re-compressed safely; skip those pages.
                 pass
 
-        if profile.get("recompress_images"):
+        if recompress_images and profile.get("recompress_images"):
             recompressed_images += _recompress_page_images(
                 page,
                 image_quality=profile.get("image_quality"),
@@ -315,6 +320,7 @@ def optimize_pdf_writer(
     )
 
 
+@scanned_page_limits()
 def reduce_pdf_size(
     input_pdf_path: str | Path,
     output_pdf_path: str | Path,
@@ -398,6 +404,7 @@ def parse_page_selection(page_spec: str, total_pages: int) -> list[int]:
     return sorted(selected)
 
 
+@scanned_page_limits()
 def extract_pdf_pages(
     input_pdf_path: str | Path,
     extracted_output_path: str | Path,
@@ -487,6 +494,7 @@ def extract_pdf_pages(
     )
 
 
+@scanned_page_limits()
 def split_pdf_to_single_page_pdfs(
     input_pdf_path: str | Path,
     output_folder: str | Path,
