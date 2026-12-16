@@ -86,8 +86,18 @@ Converts a folder of scan images into searchable PDFs by grouping files that sha
   - valid single files are still processed as one-page PDFs
 - Distinct documents that would write the same PDF name are rejected before
   processing.
-- Each page is limited to 40 million decoded pixels; one OCR document is
-  limited to 300 pages and 80 million decoded pixels in total.
+- Each page is limited to about 179 million decoded pixels, the largest image
+  the imaging library will open; one OCR document is limited to 300 pages.
+  A newspaper spread scanned at 400 DPI is 50 to 130 million pixels.
+- Pages are OCRed one at a time, and with a Balanced or Aggressive size profile
+  each page is reduced as it is made, so a long document of large pages does
+  not have to fit in memory at once. With Light, or with size reduction off,
+  every full-size page is held until the PDF is written. Greyscale pages stay
+  greyscale.
+- PDF/A output builds the whole document in memory first and keeps an
+  80-million-pixel limit per document.
+- Before a job starts, the largest page is compared with the PC's free memory.
+  If it may not fit, the activity log says so; the job still runs.
 - Crop and straighten inputs are limited to 40 million pixels and 128 MiB of
   encoded image data, validated from the same bytes used for processing.
 

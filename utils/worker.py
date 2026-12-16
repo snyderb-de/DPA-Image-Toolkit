@@ -586,6 +586,7 @@ class OcrPdfWorker(OperationWorker):
         from modules.ocr_pdf.core import (
             detect_ocrmypdf_module,
             group_ocr_input_files,
+            ocr_memory_warning,
             summarize_ocr_documents,
         )
 
@@ -619,6 +620,13 @@ class OcrPdfWorker(OperationWorker):
                     f"{summary['page_count']} page image(s) across "
                     f"{summary['document_count']} output PDF(s)"
                 )
+
+            # Not a gate either. A job of large pages can run for hours, so a
+            # PC that looks too small for it is told at the start, not after.
+            memory_warning = ocr_memory_warning(documents)
+            if memory_warning:
+                self.results.note(memory_warning)
+                self.update_status(memory_warning)
 
             run_file_batch(
                 documents,

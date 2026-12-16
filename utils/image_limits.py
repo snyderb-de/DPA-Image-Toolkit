@@ -12,13 +12,23 @@ MAX_DOCUMENT_PIXELS = 80_000_000
 MAX_DOCUMENT_PAGES = 300
 MAX_ENCODED_BYTES = 128 * 1024 * 1024
 
+# OCR to PDF holds one page at a time, so its page bound is the largest image
+# Pillow will open at all: twice Image.MAX_IMAGE_PIXELS, past which Pillow
+# raises DecompressionBombError. The 40-million figure above shut out the
+# material the tool exists for -- a newspaper spread scanned at 400 DPI is
+# 50 to 130 million pixels.
+MAX_OCR_PAGE_PIXELS = 178_956_970
 
-def check_image_page(image: Image.Image, source: str | Path) -> int:
+
+def check_image_page(
+    image: Image.Image, source: str | Path, max_pixels: int | None = None
+) -> int:
+    limit = MAX_PAGE_PIXELS if max_pixels is None else max_pixels
     width, height = image.size
     pixels = width * height
-    if width <= 0 or height <= 0 or pixels > MAX_PAGE_PIXELS:
+    if width <= 0 or height <= 0 or pixels > limit:
         raise ValueError(
-            f"Image page exceeds the {MAX_PAGE_PIXELS:,}-pixel processing limit: {source}"
+            f"Image page exceeds the {limit:,}-pixel processing limit: {source}"
         )
     return pixels
 
